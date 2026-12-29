@@ -7,7 +7,6 @@ const test = require('node:test');
 
 const pluginPath = path.resolve(__dirname, '..', 'bin', 'antigravity-cli-wakatime.js');
 const hookConfigPath = path.resolve(__dirname, '..', 'hooks.json');
-const runnerPath = path.resolve(__dirname, '..', 'scripts', 'run');
 
 function platformName() {
   return process.platform === 'win32' ? 'windows' : process.platform;
@@ -80,29 +79,71 @@ async function waitForCall(captureFile) {
   return [];
 }
 
+function envWithoutPath(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'path') delete env[key];
+  }
+  return { ...env, ...overrides };
+}
+
 test('hooks use the cross-platform runner command', () => {
+  const repoRoot = path.resolve(__dirname, '..');
   const hooks = JSON.parse(fs.readFileSync(hookConfigPath, 'utf8'))['antigravity-cli-wakatime'];
   const commands = [hooks.PreInvocation[0].command, hooks.PostToolUse[0].hooks[0].command];
 
-  assert.deepEqual(commands, ['scripts/run --event=preInvocation', 'scripts/run --event=postToolUse']);
-  assert.ok(fs.existsSync(path.resolve(__dirname, '..', 'scripts', 'run')));
-  assert.ok(fs.existsSync(path.resolve(__dirname, '..', 'scripts', 'run.cmd')));
+  assert.deepEqual(commands, [
+    "set _HOOK=' & scripts\\run.cmd --event=preInvocation & exit /b & ' ; exec scripts/run --event=preInvocation",
+    "set _HOOK=' & scripts\\run.cmd --event=postToolUse & exit /b & ' ; exec scripts/run --event=postToolUse",
+  ]);
+  assert.ok(fs.existsSync(path.resolve(repoRoot, 'scripts', 'run')));
+  assert.ok(fs.existsSync(path.resolve(repoRoot, 'scripts', 'run.cmd')));
+
+  const shell = process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : '/bin/sh';
+  const shellArgs = process.platform === 'win32' ? ['/d', '/c'] : ['-c'];
+  const currentPath = process.env.PATH || process.env.Path || '';
+  const testEnv = envWithoutPath({
+    PATH: [path.dirname(process.execPath), currentPath].filter(Boolean).join(path.delimiter),
+    NODE_OPTIONS: '--definitely-not-a-valid-node-option',
+  });
+  delete testEnv.NODE_BIN;
+
+  for (const command of commands) {
+    const result = childProcess.spawnSync(shell, [...shellArgs, command], {
+      cwd: repoRoot,
+      env: testEnv,
+      input: '',
+      encoding: 'utf8',
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {});
+    assert.equal(result.stderr, '');
+  }
+
+  assert.equal(fs.existsSync(path.resolve(repoRoot, 'nul')), false);
 });
 
-test('runner uses NODE_BIN when node is unavailable in PATH', { skip: process.platform === 'win32' }, () => {
-  const result = childProcess.spawnSync('/bin/sh', [runnerPath, '--event=postToolUse'], {
-    env: {
-      ...process.env,
+test('runner uses NODE_BIN when node is unavailable in PATH', () => {
+  const repoRoot = path.resolve(__dirname, '..');
+  const hooks = JSON.parse(fs.readFileSync(hookConfigPath, 'utf8'))['antigravity-cli-wakatime'];
+  const command = hooks.PostToolUse[0].hooks[0].command;
+  const shell = process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : '/bin/sh';
+  const shellArgs = process.platform === 'win32' ? ['/d', '/c'] : ['-c'];
+  const result = childProcess.spawnSync(shell, [...shellArgs, command], {
+    cwd: repoRoot,
+    env: envWithoutPath({
       NODE_BIN: process.execPath,
       NODE_OPTIONS: '--definitely-not-a-valid-node-option',
       PATH: '',
-    },
+    }),
     input: '',
     encoding: 'utf8',
   });
 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {});
+  assert.equal(result.stderr, '');
 });
 
 test('syncs the first invocation with Antigravity CLI and project metadata', (t) => {
